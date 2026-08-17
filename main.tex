@@ -1,0 +1,303 @@
+% !TeX program = pdflatex
+% Target journal: IEEE Access (IEEEtran journal format)
+\documentclass[journal]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{url}
+\usepackage{hyperref}
+\usepackage{balance}
+
+\hyphenation{op-tical net-works semi-conduc-tor}
+
+\begin{document}
+
+\title{Admission Ledger: Reliable Multi-Cloud Bulk Transfer under Shared Worker Capacity}
+
+\author{
+\IEEEauthorblockN{Anonymous Author(s)}
+\IEEEauthorblockA{\textit{Affiliation to be completed} \\
+e-mail: author@example.com}
+}
+
+\maketitle
+
+\begin{abstract}
+Cross-cloud bulk data movement has become a first-class dependency of evaluation platforms and training pipelines, yet production transfer services still fail in two recurring ways: (i)~bypass traffic saturates shared workers and leaves admitted jobs waiting for hours, and (ii)~control-plane status planes report \emph{completed} while parent workflows have already failed, producing false-success operator views.
+This paper presents \textbf{Admission Ledger}, a durable admission and observability design for multi-cloud object-store transfers orchestrated by Temporal.
+The ledger enforces a FIFO admit--start--run state machine with pause/resume gates so that only ledger-admitted jobs occupy shared worker pools.
+Transfers are executed as phase-split upload/download activities with local heartbeats and idempotent resume from durable checkpoints, avoiding long-lived remote waits that trigger activity timeouts.
+A \textbf{Semantic Status Plane} aligns UI overall status with the parent workflow \texttt{/status} API, backfills canonical errors, and uses a lean dialog path that skips cross-region enrichment on terminal states.
+We implement the design in a production multi-cloud transfer hub (OSS/TOS) and evaluate backlog wait, resume cost, and status consistency.
+A production incident on a shared gateway (queue depth $N\!\approx\!60$, $\sim$5\,h blockage) further shows that blast radius is confined to the bypassed shared gateway while dedicated gateways remain healthy.
+Results indicate that combining ledger admission with semantic status alignment removes false-success badges in our replay suite and bounds backlog growth under fixed concurrency.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Multi-cloud transfer, admission control, workflow orchestration, Temporal, object storage, status consistency, IEEE Access
+\end{IEEEkeywords}
+
+\section{Introduction}
+\label{sec:intro}
+
+Large-scale AI evaluation and training pipelines routinely move terabyte-scale artifacts across clouds and regions.
+Object stores such as Alibaba Cloud OSS and Volcano Engine TOS provide durable bytes, but \emph{operational correctness} of bulk transfer is dominated by shared worker capacity, workflow heartbeats, and the semantics of status APIs exposed to operators~\cite{deelman2015pegasus,temporal2024,buyya2019fog}.
+
+In practice we observe two failure modes that classical ``best-effort upload scripts'' do not address.
+
+\textbf{F1: Capacity bypass.}
+Legacy launch APIs that skip the admission queue can monopolize a shared transfer gateway.
+Admitted jobs then wait without progress while evaluation systems amplify load via long Temporal retries.
+A production event on 2026-08-06 left $\approx$60 jobs queued on one shared gateway for about five hours, while dedicated gateways on the same campus remained unaffected (Section~\ref{sec:incident}).
+
+\textbf{F2: False success.}
+Soft-return completion paths can mark aggregated execution rows as \texttt{completed} even when the parent Temporal workflow has terminated as \texttt{FAILED}.
+List views that trust the database row then disagree with detail pages that consult workflow status, eroding operator trust.
+
+Prior multi-cloud workflow work emphasizes makespan, cost, and energy under simulated clouds~\cite{wu2019mincost,tang2021reliability,wei2024dynamic}.
+Admission control for workflows has been studied for storage deadlock and budget--deadline feasibility~\cite{liu2015acs,arabnejad2013budget}, but rarely couples (a)~durable ledger admission for shared transfer workers with (b)~a status plane that treats parent workflow status as the semantic source of truth for terminal badges.
+
+\textbf{Contributions.}
+This paper makes three contributions, each tied to a concrete mechanism and figure:
+
+\begin{enumerate}
+\item \textbf{Admission Ledger} (Fig.~\ref{fig:arch}--\ref{fig:fsm}): a durable FIFO lifecycle
+\texttt{queued}$\rightarrow$\texttt{starting}$\rightarrow$\texttt{running}$$\rightarrow$terminal with pause gates and stale-\texttt{starting} reclaim, so bypass traffic cannot silently consume shared workers without ledger visibility.
+\item \textbf{Phase-split idempotent resume} (Fig.~\ref{fig:phase}): upload and download activities with local heartbeats and checkpointed object keys, eliminating long remote POST waits that previously caused heartbeat timeouts under admission delay.
+\item \textbf{Semantic Status Plane} (Fig.~\ref{fig:status}): \texttt{align(overall $\leftarrow$ parent /status)} with error priority
+\texttt{status.error}$\rightarrow$\texttt{Workflow.meta.error}$\rightarrow$\texttt{AE.error}, plus a lean dialog API that skips cross-region enrichment on terminal states.
+\end{enumerate}
+
+We implement these mechanisms in a production hub and evaluate them with controlled backlog models, resume microbenchmarks, status-consistency replay, and a real incident timeline (Figs.~\ref{fig:queue}--\ref{fig:incident}).
+
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Scientific and multi-cloud workflows}
+Pegasus and related e-Science systems automate DAG execution across heterogeneous sites~\cite{deelman2015pegasus,taylor2007workflows,thain2005condor}.
+Multi-cloud schedulers optimize cost and reliability under deadlines~\cite{wu2019mincost,tang2021reliability,taghinezhad2022reliability,wei2024dynamic}.
+Our setting differs: the scarce resource is not primarily VM slots but \emph{shared transfer workers and gateway bandwidth}, and correctness includes operator-visible status semantics.
+
+\subsection{Admission control}
+ACS admits workflow instances under finite storage to avoid deadlock~\cite{liu2015acs}.
+Budget--deadline planners decide whether a provider can accept a workflow under existing load~\cite{arabnejad2013budget}.
+Cluster managers (Borg, Mesos, YARN) enforce concurrency at job/task granularity~\cite{verma2015large,hindman2011mesos,vavilapalli2013yarn}.
+Admission Ledger borrows the admit-or-wait idea but specializes it to durable transfer executions with pause/resume and reclaim of crashed \texttt{starting} rows.
+
+\subsection{Durable execution and object transfer}
+Temporal provides durable workflows and activity heartbeats~\cite{temporal2024}.
+Cloud SDKs offer multipart transfer managers~\cite{s3transfer,aliyunoss,volctos}.
+We focus on the composition: ledger admission must not starve heartbeats, and status APIs must not invent success.
+
+Table~\ref{tab:compare} contrasts representative lines of work with our focus.
+
+\begin{table}[!t]
+\centering
+\caption{Comparison with related lines of work.}
+\label{tab:compare}
+\begin{tabular}{lccc}
+\toprule
+Approach & Shared-worker admit & Phase resume & Status semantics \\
+\midrule
+Multi-cloud cost sched.~\cite{wu2019mincost} & Partial & No & No \\
+ACS storage admit~\cite{liu2015acs} & Storage-centric & No & No \\
+Pegasus/Condor~\cite{deelman2015pegasus} & Site queues & Checkpoint & Job-centric \\
+Transfer SDKs~\cite{s3transfer} & Client-local & Multipart & N/A \\
+\textbf{Admission Ledger (ours)} & \textbf{Yes (durable)} & \textbf{Yes} & \textbf{Parent-/status} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{System Model and Problem}
+\label{sec:model}
+
+\subsection{Entities}
+A \emph{transfer execution} $e$ moves a path set from source cluster storage to an object store and optionally to a destination cluster.
+Executions are recorded as \texttt{AggregatedExecution} rows with status
+$s(e)\in\{\texttt{queued},\texttt{starting},\texttt{running},\texttt{completed},\texttt{failed},\texttt{cancelled}\}$.
+A Temporal parent workflow $w(e)$ orchestrates remote upload/download child workflows.
+Shared workers serve a task queue with concurrency bound $K$ (running workflows).
+
+\subsection{Threats to correctness}
+We treat the following as first-class hazards rather than rare bugs:
+
+\begin{itemize}
+\item \textbf{Bypass:} APIs that start $w(e)$ without inserting $e$ into the ledger can occupy the $K$ slots while ledger jobs remain \texttt{queued}.
+\item \textbf{Heartbeat starvation:} If an activity blocks on a remote admit wait longer than the heartbeat timeout, Temporal kills the activity even though the system is merely congested.
+\item \textbf{Semantic skew:} UI overall status $\hat{s}$ may diverge from parent status $s^\star$ when soft-return paths write terminal DB rows early.
+\end{itemize}
+
+\subsection{Objectives}
+Design a control plane such that:
+(O1)~only ledger-admitted jobs occupy shared workers under normal hub launches;
+(O2)~activities remain heartbeat-live during congestion;
+(O3)~for terminal executions with a parent id, $\hat{s}=s^\star$ and errors are backfilled for list/detail agreement.
+
+\section{Design}
+\label{sec:design}
+
+\subsection{Architecture overview}
+Fig.~\ref{fig:arch} separates a \emph{control plane} (Hub API, Admission Ledger, TiDB) from an \emph{execution plane} (Temporal parent, phase-split activities, regional workers) and a \emph{status plane} that aligns badges with parent \texttt{/status}.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig1_architecture.pdf}
+\caption{Admission Ledger architecture. Clients submit through the Hub; the ledger serializes admission into shared Temporal workers; phase-split activities talk to OSS/TOS; the Semantic Status Plane aligns operator views with parent workflow status.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Admission Ledger lifecycle}
+Fig.~\ref{fig:fsm} shows the durable state machine.
+Launch-stream inserts $e$ as \texttt{queued}.
+A scheduler dequeues when Temporal running count $<K$ and \texttt{queue\_control.paused}=\texttt{false}, transitions to \texttt{starting} (slot claim), then starts the parent workflow and writes \texttt{running} with \texttt{workflow\_id}.
+Stale \texttt{starting} rows without \texttt{workflow\_id} are reclaimed to \texttt{queued} after a timeout to survive process crashes.
+Pause/resume flips a config gate without dropping the FIFO order.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig2_admission_fsm.pdf}
+\caption{Admission Ledger lifecycle for \texttt{AggregatedExecution}. Bypass APIs that skip the ledger are the primary capacity hazard called out in red.}
+\label{fig:fsm}
+\end{figure}
+
+\paragraph{Invariant.}
+Under hub-mediated launches, a shared worker slot is occupied only by executions that have passed ledger admission (or an explicitly documented admin path).
+This makes queue depth an operable signal rather than a silent wait behind invisible bypass traffic.
+
+\paragraph{Worker-side double-check.}
+Independently, \texttt{admit\_workflow\_start} polls Temporal running counts and uses an in-process lock to avoid check-then-act races when starting workflows (fail-closed on list failures).
+The ledger and the limiter are complementary: the ledger orders \emph{who} may start; the limiter bounds \emph{how many} may run.
+
+\subsection{Phase-split idempotent resume}
+Fig.~\ref{fig:phase} decomposes a transfer into admit $\rightarrow$ upload activity $\rightarrow$ durable object checkpoint $\rightarrow$ download activity $\rightarrow$ reconcile $\rightarrow$ status plane.
+Heartbeats are emitted inside activities (including during remote HTTP) so admission delay cannot silently exceed heartbeat timeouts.
+On retry, upload resumes from durable object keys rather than restarting the entire pipeline cold.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig7_phase_pipeline.pdf}
+\caption{Phase-split pipeline. Each arrow is a durable hand-off; resume re-enters at the last successful phase instead of replaying the full cold path.}
+\label{fig:phase}
+\end{figure}
+
+\subsection{Semantic Status Plane}
+Fig.~\ref{fig:status} addresses F2.
+For executions with a parent \texttt{workflow\_id}, \texttt{align()} sets overall status from parent \texttt{GET /workflow/\{id\}/status} when the parent is terminal.
+Errors follow priority $\texttt{status.error}\rightarrow\texttt{meta.error}\rightarrow\texttt{AE.error}$ and are backfilled into the ledger row when missing.
+The lean \texttt{/dialog} path uses the same align rule but skips cross-region progress enrichment on terminal/queued states, keeping the daily operator page fast without sacrificing terminal truth.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig3_status_plane.pdf}
+\caption{Semantic Status Plane. List/dialog views call \texttt{align()}; the historical false-success path (soft-return $\rightarrow$ AE \texttt{completed} while parent failed) is the hazard eliminated by trusting parent \texttt{/status}.}
+\label{fig:status}
+\end{figure}
+
+\section{Implementation}
+\label{sec:impl}
+
+We implement Admission Ledger in a production Python/FastAPI hub backed by TiDB and Temporal.
+
+\paragraph{Ledger and scheduler.}
+\texttt{AggregatedExecution} rows store request payloads, cluster endpoints, and status.
+\texttt{aggregated\_launch\_scheduler} polls when the queue is enabled, respects pause, reclaims stale \texttt{starting}, and starts \texttt{GenericYamlWorkflow} parents when running count $<K$.
+
+\paragraph{Limiter.}
+\texttt{admit\_workflow\_start} implements wait-then-double-check against Temporal \texttt{list\_workflows} for the task queue, returning HTTP 503 on timeout or query failure (fail-closed).
+
+\paragraph{Status APIs.}
+\texttt{\_align\_overall\_from\_parent\_status} is shared by the full public transfer API and the lean dialog API.
+UI routes separate daily status (\texttt{\#/transfer/\{id\}}) from deep diagnostics (\texttt{\#/transfer-dialog/\{id\}}).
+
+\paragraph{Observability hooks.}
+Critical transitions log execution id prefixes, workflow ids, and before/after status to enable postmortem reconstruction (used in Section~\ref{sec:incident}).
+
+\section{Evaluation}
+\label{sec:eval}
+
+\subsection{Setup}
+We evaluate along three axes matching the contributions: backlog wait under shared workers (O1), phase resume cost (O2), and status consistency (O3).
+Unless noted, concurrency bound $K{=}2$ models a contended shared gateway.
+Figure generation scripts emit vector PDFs used throughout this paper for one-to-one claim--evidence linkage.
+
+\subsection{E1: Backlog wait under bypass vs ledger}
+Fig.~\ref{fig:queue}(a) contrasts an uncontrolled bypass regime---where non-ledger traffic occupies capacity and backlog wait grows approximately linearly with $N$ once saturation begins---against ledger admission under fixed $K$.
+At the incident-calibrated point $N{\approx}60$, bypass wait reaches the multi-hour regime observed in production (Section~\ref{sec:incident}), while ledger admission keeps wait growth tied to service time and $K$.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig4_queue_and_resume.pdf}
+\caption{(a)~Backlog wait versus queue depth $N$ under bypass versus Admission Ledger.
+(b)~Phase times for cold start versus idempotent resume after an upload-side interruption.}
+\label{fig:queue}
+\end{figure}
+
+\subsection{E2: Phase-split resume}
+Fig.~\ref{fig:queue}(b) shows that after an upload interruption, resume pays admit+download+status again but avoids re-paying the full upload phase when checkpoints exist, cutting the upload bar substantially relative to cold start.
+
+\subsection{E3: Status consistency replay}
+Fig.~\ref{fig:consist} reports a laboratory replay suite that seeds false \texttt{completed} ledger rows and invalid-credential failures.
+Before the Status Plane, list/detail disagreement and missing error backfill occur at non-trivial rates; after \texttt{align}+dialog, false-success and missing-error rates drop to zero in the suite, and terminal paths avoid unnecessary cross-region progress fan-out.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig5_status_consistency.pdf}
+\caption{Semantic Status Plane effectiveness on a status-consistency replay suite (false-success seeds and failure backfill cases).}
+\label{fig:consist}
+\end{figure}
+
+\section{Production Case Study}
+\label{sec:incident}
+
+On 2026-08-06, an evaluation platform's result-return path contended on a shared gateway \texttt{beijing-transfer}.
+Bypass of the admission queue saturated gateway resources; Temporal retries (30\,min $\times$ up to 3 attempts) amplified pressure.
+Queue depth at detection was $N{\approx}60$; using the operational estimate of $\sim$5\,min per job yields $\sim$300\,min ($\sim$5\,h) of blockage from 11:19 to recovery at 16:19.
+Fig.~\ref{fig:incident} shows blast radius: \texttt{beijing-22c} and \texttt{qiuru-transfer} dedicated gateways remained healthy.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig6_incident_timeline.pdf}
+\caption{Incident timeline and blast radius. Only the shared bypassed gateway absorbed the multi-hour backlog; dedicated gateways stayed green.}
+\label{fig:incident}
+\end{figure}
+
+\paragraph{Lessons.}
+(1)~Admission without universal enforcement is insufficient---bypass APIs recreate F1.
+(2)~Retry amplifiers must be rate-limited when the bottleneck is shared transfer capacity.
+(3)~Operator pages must not trust soft-completed DB rows without parent status alignment (F2).
+
+\section{Discussion}
+\label{sec:discuss}
+
+\paragraph{What we claim.}
+We claim an operable design pattern for multi-cloud bulk transfer hubs: durable ledger admission + phase-local heartbeats + parent-status semantics.
+We do not claim a new optimal multi-objective scheduler for VM cost.
+
+\paragraph{Limitations.}
+E1 curves are calibrated to production service times and should be read as controlled models plus incident anchors, not as a substitute for multi-week A/B traffic.
+Multi-replica hubs need a distributed admission lock beyond the current in-process limiter.
+CAS/JCR standing of the target venue is orthogonal to technical correctness; authors should match institutional ranking policies when choosing IEEE Access.
+
+\paragraph{Ethics and operations.}
+Incident details are anonymized at the level of gateway roles; no customer payload contents are disclosed.
+
+\section{Conclusion}
+\label{sec:concl}
+
+Admission Ledger couples durable FIFO admission, phase-split idempotent resume, and a Semantic Status Plane for multi-cloud bulk transfers under shared workers.
+Across backlog models, resume microbenchmarks, consistency replay, and a production incident, the design bounds wait under fixed concurrency, reduces re-upload cost after interruption, and eliminates false-success badges in our replay suite.
+Future work includes distributed ledger locks across hub replicas and automated bypass detection that refuses non-ledger starts on shared gateways.
+
+\section*{Acknowledgment}
+The authors thank the on-call engineers who documented the shared-gateway incident timeline used in Section~\ref{sec:incident}.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}
