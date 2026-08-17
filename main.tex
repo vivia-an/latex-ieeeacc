@@ -68,7 +68,7 @@ This paper makes three contributions, each tied to a concrete mechanism and figu
 
 \begin{enumerate}
 \item \textbf{Admission Ledger} (Fig.~\ref{fig:arch}--\ref{fig:fsm}): a durable FIFO lifecycle
-\texttt{queued}$\rightarrow$\texttt{starting}$\rightarrow$\texttt{running}$$\rightarrow$terminal with pause gates and stale-\texttt{starting} reclaim, so bypass traffic cannot silently consume shared workers without ledger visibility.
+\texttt{queued}$\rightarrow$\texttt{starting}$\rightarrow$\texttt{running}$\rightarrow$terminal with pause gates and stale-\texttt{starting} reclaim, so bypass traffic cannot silently consume shared workers without ledger visibility.
 \item \textbf{Phase-split idempotent resume} (Fig.~\ref{fig:phase}): upload and download activities with local heartbeats and checkpointed object keys, eliminating long remote POST waits that previously caused heartbeat timeouts under admission delay.
 \item \textbf{Semantic Status Plane} (Fig.~\ref{fig:status}): \texttt{align(overall $\leftarrow$ parent /status)} with error priority
 \texttt{status.error}$\rightarrow$\texttt{Workflow.meta.error}$\rightarrow$\texttt{AE.error}, plus a lean dialog API that skips cross-region enrichment on terminal states.
